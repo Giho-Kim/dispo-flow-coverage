@@ -252,6 +252,7 @@ class Config:
     uniform_mix: float = .1
     goal_pool_multiplier: int = 1
     coverage_state_rbf: bool = False
+    coverage_joint_dim: int = 0
     coverage_weighting: str = 'linear'
     gram_ema_rate: float = .995
     epsilon: float = .1
@@ -260,6 +261,8 @@ class Config:
     def __post_init__(self):
         if not 0 <= self.gram_ema_rate < 1:
             raise ValueError('gram_ema_rate must be in [0,1)')
+        if self.coverage_joint_dim < 0:
+            raise ValueError('coverage_joint_dim must be nonnegative')
         if self.goal_pool_multiplier < 1:
             raise ValueError('goal_pool_multiplier must be positive')
         if self.coverage_weighting not in ('linear', 'power'):
@@ -323,6 +326,13 @@ class Learner:
         self.ridge = config.ridge * torch.eye(config.feature_dim, device=self.device, dtype=torch.float64)
         self.replay = Replay()
         self.gram_ema = None
+        self.coverage_projection = None
+        if config.coverage_joint_dim:
+            projection_rng = np.random.default_rng(731)
+            self.coverage_projection = tuple(
+                self.tensor(projection_rng.standard_normal((config.feature_dim, config.coverage_joint_dim)))
+                for _ in range(2))
+
         self.round = 0
         self.env_steps = 0
         self.history = []
@@ -332,10 +342,20 @@ class Learner:
         return torch.as_tensor(np.asarray(value, dtype=dtype)).to(self.device, non_blocking=True)
 
     @torch.no_grad()
-    def _training_weights(self, observations, targets):
+    def _training_weights(self, observations, targets, state_features=None):
         targets = targets.double()
         joint_block = torch.cat((torch.ones_like(targets[:, :1]), targets), dim=1)
-        if self.config.coverage_state_rbf:
+        if self.config.coverage_joint_dim:
+            if state_features is None:
+                raise ValueError('Joint coverage requires replay state features')
+            state_projection, outcome_projection = self.coverage_projection
+            # Fixed global scaling preserves outcome magnitude and the constant feature.
+            state = state_features / self.config.feature_dim ** .5
+            outcome = targets.to(self.dtype) * (1 - self.config.gamma) / self.config.feature_dim ** .5
+            joint = ((state @ state_projection) * (outcome @ outcome_projection)
+                     / self.config.coverage_joint_dim ** .5).double()
+            batch_gram = joint.T @ joint / len(targets)
+        elif self.config.coverage_state_rbf:
             if self.config.obs_dim != 104:
                 raise ValueError('State RBF coverage requires Four Rooms observations')
             from environments import fourrooms_cells
@@ -362,7 +382,7 @@ class Learner:
         width = self.gram_ema.shape[-1]
         ridge = self.config.ridge * torch.eye(width, device=targets.device, dtype=targets.dtype)
         inverse = torch.linalg.inv(self.gram_ema + ridge)
-        if self.config.coverage_state_rbf:
+        if self.config.coverage_state_rbf or self.config.coverage_joint_dim:
             leverage = ((joint @ inverse) * joint).sum(dim=1).clamp_min(0)
         else:
             projected = (inverse.index_select(0, states) @ joint_block[:, :, None]).squeeze(-1)
@@ -391,7 +411,7 @@ class Learner:
         successors = self.flow.sample(batch['next_observations'], self.model_rng,
                                       step_clip=bootstrap_step_clip)
         y = bellman_target(batch['features'], successors, batch['terminated'], c.gamma)
-        weight_args = {'weights': self._training_weights(batch['observations'], y)} if coverage else {}
+        weight_args = {'weights': self._training_weights(batch['observations'], y, batch['features'])} if coverage else {}
         # Preserve the outcome Bellman distribution; tilt only readout training.
         flow_loss = self.flow.loss(batch['observations'][:c.batch_size], y[:c.batch_size], self.model_rng)
         self.flow.backward(flow_loss)
@@ -493,6 +513,9 @@ class Learner:
                     history=self.history, run_spec=run_spec)
         arrays = {f'replay/{k}': v[:self.replay.size] for k, v in self.replay.arrays.items()}
         arrays['model_rng'] = self.model_rng.get_state().numpy()
+        if self.coverage_projection is not None:
+            for index, projection in enumerate(self.coverage_projection):
+                arrays[f'coverage_projection/{index}'] = projection.cpu().numpy()
         if self.gram_ema is not None:
             arrays['gram_ema'] = self.gram_ema.detach().cpu().numpy()
         for name, (flow, net) in self._checkpoint_flows().items():
@@ -540,6 +563,15 @@ class Learner:
             obj = cls(Config(**config), device)
             if 'gram_ema' in data:
                 obj.gram_ema = torch.as_tensor(data['gram_ema'], dtype=torch.float64, device=obj.device)
+            if spec.get('environment') == 'ogbench' and spec.get('method') == 'coverage' and not obj.config.coverage_joint_dim:
+                obj.config.coverage_joint_dim = 512
+                projection_rng = np.random.default_rng(731)
+                obj.coverage_projection = tuple(
+                    obj.tensor(projection_rng.standard_normal((obj.config.feature_dim, 512)))
+                    for _ in range(2))
+                obj.gram_ema = None
+            if 'coverage_projection/0' in data:
+                obj.coverage_projection = tuple(obj.tensor(data[f'coverage_projection/{i}']) for i in range(2))
             obj.rng.bit_generator.state = meta['rng']
             if 'model_rng' in data:
                 rng = data['model_rng']

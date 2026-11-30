@@ -257,7 +257,8 @@ def main():
                 c = Config(obs_dim, fdim, actions=actions,
                            tilt=Config.tilt if args.tilt is None else args.tilt,
                            uniform_mix=Config.uniform_mix if args.uniform_mix is None else args.uniform_mix,
-                           goal_pool_multiplier=args.goal_pool_multiplier or 1,
+                           goal_pool_multiplier=args.goal_pool_multiplier or (5 if new_ogbench and args.method == 'coverage' else 1),
+                           coverage_joint_dim=512 if new_ogbench and args.method == 'coverage' else 0,
                            coverage_weighting=args.coverage_weighting or Config.coverage_weighting,
                            gram_ema_rate=Config.gram_ema_rate if args.gram_ema_rate is None else args.gram_ema_rate,
                            outcome_simplex=args.environment == 'garnet',
@@ -283,7 +284,8 @@ def main():
                     args.rounds = (target_updates + updates_per_round - 1) // updates_per_round
                 else:
                     target_updates = args.rounds * updates_per_round
-                batches = epoch_batches(learner.replay.size, learner.config.batch_size,
+                batches = epoch_batches(learner.replay.size, learner.config.batch_size *
+                                        (learner.config.goal_pool_multiplier if spec['method'] == 'coverage' else 1),
                                         learner.config.seed, learner.flow.steps)
             elif args.rounds is None:
                 args.rounds = 100
@@ -312,7 +314,7 @@ def main():
                     rbf = fourrooms_rbf_features()
                     feature = lambda obs, action: rbf[obs.argmax()]
                     spec['eval_tasks'] = len(FOURROOMS_GOALS)
-            coverage = spec['environment'] in ('garnet', 'fourrooms') and spec['method'] == 'coverage'
+            coverage = spec['environment'] in ('garnet', 'fourrooms', 'ogbench') and spec['method'] == 'coverage'
             if args.wandb_mode != 'disabled':
                 import wandb
 
@@ -357,7 +359,7 @@ def main():
                     losses = []
                     with tqdm(total=updates, desc=f'OGBench updates from {learner.flow.steps}', unit='update') as progress:
                         for _ in range(updates):
-                            losses.append(learner.update_tensor(indices=next(batches), bootstrap_step_clip=True))
+                            losses.append(learner.update_tensor(coverage=coverage, indices=next(batches), bootstrap_step_clip=True))
                             progress.update()
                     learner.round = (learner.flow.steps + updates_per_round - 1) // updates_per_round
                 else:
