@@ -1,6 +1,8 @@
 """Offline DiSPO training and goal evaluation for OGBench AntMaze."""
 
 from pathlib import Path
+import os
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -17,8 +19,27 @@ EVAL_EPISODES = 250
 
 def open_env(dataset, terminate_at_goal=False):
     import ogbench
+    from ogbench.locomaze import maze
 
-    return ogbench.make_env_and_datasets(dataset, env_only=True, terminate_at_goal=terminate_at_goal)
+    # OGBench 1.2.2 discards mkstemp's open descriptor. Track files during
+    # construction and release them after MuJoCo has loaded the XML.
+    temporary_files = []
+    original_tempfile = maze.tempfile
+
+    def tracked_mkstemp(*args, **kwargs):
+        descriptor, path = original_tempfile.mkstemp(*args, **kwargs)
+        temporary_files.append((descriptor, path))
+        return descriptor, path
+
+    maze.tempfile = SimpleNamespace(mkstemp=tracked_mkstemp)
+    try:
+        return ogbench.make_env_and_datasets(
+            dataset, env_only=True, terminate_at_goal=terminate_at_goal)
+    finally:
+        maze.tempfile = original_tempfile
+        for descriptor, path in temporary_files:
+            os.close(descriptor)
+            Path(path).unlink(missing_ok=True)
 
 
 def load_replay(dataset, device):
