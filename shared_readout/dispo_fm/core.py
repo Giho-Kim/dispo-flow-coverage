@@ -55,9 +55,9 @@ class Flow:
         self.solver = None
 
     @torch.no_grad()
-    def sample(self, context, rng, count=None, guidance=None):
+    def sample(self, context, rng, count=None, guidance=None, *, step_clip=False):
         solver = (self.config.ode_solver, self.config.ode_steps, self.outcome and self.config.outcome_simplex,
-                  self.outcome and self.config.outcome_step_clip)
+                  self.outcome and (self.config.outcome_step_clip or step_clip))
         if self.solver != solver:
             self.solver = solver
             self.solver_steps = self.config.ode_steps
@@ -104,7 +104,7 @@ class Flow:
         # A single context can condition a whole bank without repeated embedding/FiLM work.
         dt = 1 / self.solver_steps
         context_embedding = self.ema.context_embedding(context)
-        if guidance is not None:
+        if guidance is not None and not self.solver[3]:
             # A score shift t*g induces the velocity shift (1-t)*g for
             # x_t = (1-t)*noise + t*outcome, including the limit at t=0.
             for step, embedding in enumerate(self.time_embeddings[:-1]):
@@ -118,19 +118,22 @@ class Flow:
                 x = predicted
             return self.lower + (x.clamp(-1, 1) + 1) * .5 * self.span
         if self.solver[3]:
-            def clipped_velocity(value, embedding, remaining):
+            def clean_endpoint(value, embedding, remaining):
                 velocity = self.ema.velocity(value, embedding, context_embedding)
+                if guidance is not None:
+                    velocity = velocity + remaining * guidance
                 # For straight-line FM, x + (1 - t) * v predicts the clean endpoint.
-                endpoint = (value + remaining * velocity).clamp(-1, 1)
-                return (endpoint - value) / remaining
+                return (value + remaining * velocity).clamp(-1, 1)
 
             for step, t in enumerate(self.time_embeddings[:-1]):
                 remaining = (self.solver_steps - step) * dt
-                v = clipped_velocity(x, t, remaining)
-                predicted = x + dt * v
+                endpoint = clean_endpoint(x, t, remaining)
+                predicted = x.lerp(endpoint, dt / remaining)
                 # The endpoint velocity is undefined at t=1 after clipping.
                 if self.solver[0] == 'heun' and step + 1 < self.solver_steps:
-                    next_v = clipped_velocity(predicted, self.time_embeddings[step + 1], remaining - dt)
+                    v = (endpoint - x) / remaining
+                    next_endpoint = clean_endpoint(predicted, self.time_embeddings[step + 1], remaining - dt)
+                    next_v = (next_endpoint - predicted) / (remaining - dt)
                     x = x + .5 * dt * (v + next_v)
                 else:
                     x = predicted
@@ -373,7 +376,7 @@ class Learner:
         mix = self.config.uniform_mix
         return ((1 - mix) * weights + mix / len(weights)).to(self.dtype)
 
-    def update_tensor(self, coverage=False, indices=None):
+    def update_tensor(self, coverage=False, indices=None, *, bootstrap_step_clip=False):
         c = self.config
         pool_size = c.batch_size * (c.goal_pool_multiplier if coverage else 1)
         if indices is None:
@@ -385,7 +388,8 @@ class Learner:
         batch = {key: self.tensor(value) for key, value in samples.items()
                  if key != 'truncated'}
         # Draw the detached bootstrap once and share the physical target between models.
-        successors = self.flow.sample(batch['next_observations'], self.model_rng)
+        successors = self.flow.sample(batch['next_observations'], self.model_rng,
+                                      step_clip=bootstrap_step_clip)
         y = bellman_target(batch['features'], successors, batch['terminated'], c.gamma)
         weight_args = {'weights': self._training_weights(batch['observations'], y)} if coverage else {}
         # Preserve the outcome Bellman distribution; tilt only readout training.

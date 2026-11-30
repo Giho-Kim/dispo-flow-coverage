@@ -336,7 +336,7 @@ def main():
                 updates = spec['pretrain_updates']
                 for _ in tqdm(range(updates), desc='Pretraining', unit='update',
                               dynamic_ncols=True, disable=updates == 0):
-                    learner.update_tensor(coverage=coverage)
+                    learner.update_tensor(coverage=coverage, bootstrap_step_clip=ogbench)
                 save_round(learner, args.output, spec, snapshot=True)
                 if run is not None:
                     upload_checkpoint(run, args.output, learner.round)
@@ -357,7 +357,7 @@ def main():
                     losses = []
                     with tqdm(total=updates, desc=f'OGBench updates from {learner.flow.steps}', unit='update') as progress:
                         for _ in range(updates):
-                            losses.append(learner.update_tensor(indices=next(batches)))
+                            losses.append(learner.update_tensor(indices=next(batches), bootstrap_step_clip=True))
                             progress.update()
                     learner.round = (learner.flow.steps + updates_per_round - 1) // updates_per_round
                 else:

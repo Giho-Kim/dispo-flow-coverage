@@ -116,10 +116,12 @@ def evaluate_antmaze(learner, spec, episodes, seed):
                     -np.linalg.norm(next_obs[:, None, :2] - goals[None], axis=2) / 20)
                 weights = learner.tensor((inverse_design @ reward_targets).T)
                 guidance = .5 * weights * learner.flow.span * .5
+                # The final Fourier feature is constant, so it cannot rank continuing outcomes.
+                guidance[:, -1] = 0
                 active = np.ones(stop - start, dtype=bool)
                 for _ in range(horizon):
                     observation = learner.tensor(observations)
-                    outcomes = learner.flow.sample(observation, rng, guidance=guidance)
+                    outcomes = learner.flow.sample(observation, rng, guidance=guidance, step_clip=True)
                     context = torch.cat((observation, outcomes), dim=1)
                     normalized = learner.readout.sample(context, rng)
                     actions = (learner.action_low + (normalized + 1) * .5 * learner.action_span).cpu().numpy()
