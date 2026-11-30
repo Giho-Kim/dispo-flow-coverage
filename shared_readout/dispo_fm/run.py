@@ -126,8 +126,8 @@ def main():
     if args.method is None:
         args.method = 'uniform' if args.environment in ('ocbench', 'ogbench') else 'coverage'
     if new_ogbench:
-        if args.method != 'uniform' or args.features != 'state' or args.offline_data or args.pretrain_updates:
-            parser.error('OGBench uses official offline datasets, uniform batches, state features and no separate pretraining')
+        if args.features != 'state' or args.offline_data or args.pretrain_updates:
+            parser.error('OGBench uses official offline datasets, state features and no separate pretraining')
     if not args.resume and args.environment == 'ocbench':
         if args.method != 'uniform' or args.features != 'state':
             parser.error('OCBench currently requires --method uniform --features state')
