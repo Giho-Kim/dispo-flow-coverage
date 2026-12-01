@@ -55,7 +55,7 @@ class Flow:
         self.solver = None
 
     @torch.no_grad()
-    def sample(self, context, rng, count=None, guidance=None, *, step_clip=False):
+    def sample(self, context, rng, count=None, guidance=None, *, step_clip=False, guidance_method='legacy'):
         if step_clip is True or (not step_clip and self.outcome and self.config.outcome_step_clip):
             step_clip = 'legacy'
         elif step_clip == 'final-only':
@@ -71,6 +71,10 @@ class Flow:
         x = torch.randn((len(context) if count is None else count, self.dimension),
                         device=context.device, dtype=context.dtype, generator=rng)
         if guidance is not None:
+            if guidance_method == 'cov-g':
+                return self._integrate_cov_guidance(x, context, guidance)
+            if guidance_method != 'legacy':
+                raise ValueError('Unknown guidance method')
             return self._integrate(x, context, guidance)
         # Collection and bootstrap use fixed shapes. Keep graph memory bounded for other callers.
         key = (len(context), len(x))
@@ -87,6 +91,29 @@ class Flow:
         static_context.copy_(context)
         graph.replay()
         return result.clone()
+
+    def _integrate_cov_guidance(self, x, context, guidance):
+        """FM covariance guidance (Feng et al., Eq. 7), with an unguided t=0 step."""
+        if self.solver[0] != 'euler':
+            raise ValueError('cov-g guidance currently requires Euler integration')
+        dt = 1 / self.solver_steps
+        context_embedding = self.ema.context_embedding(context).detach()
+        for step, embedding in enumerate(self.time_embeddings[:-1]):
+            t = step * dt
+            with torch.enable_grad():
+                value = x.detach().requires_grad_(True)
+                velocity = self.ema.velocity(value, embedding, context_embedding)
+                endpoint = value + (1 - t) * velocity
+                if step:
+                    reward = (endpoint * guidance).sum()
+                    gradient = torch.autograd.grad(reward, value)[0]
+                    velocity = velocity + ((1 - t) / t) * gradient
+                if self.solver[3]:
+                    endpoint = (value + (1 - t) * velocity).clamp(-1, 1)
+                    x = value.lerp(endpoint, dt / (1 - t)).detach()
+                else:
+                    x = (value + dt * velocity).detach()
+        return self.lower + (x.clamp(-1, 1) + 1) * .5 * self.span
 
     def _capture_sample(self, x, context):
         # Random noise stays outside capture and EMA parameters are updated in place.

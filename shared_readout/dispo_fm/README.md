@@ -138,11 +138,12 @@ score is the mean success rate across tasks. Task success rates, per-episode
 success, lengths, and rewards are saved. Standalone evaluation uses the same
 250-episode default. Inference batches up to 50 episodes on the GPU.
 The EMA policy fits dense AntMaze reward weights from up to 10,000 next
-observations. At each visit it ranks 128 sampled outcomes by default and
-generates one action for the best outcome. Set `--ogbench-eval-candidates` on
-training or `--candidates` on standalone evaluation to change this count.
-Use `--ogbench-planner legacy-guidance` to reproduce the previous planner.
-Euler uses 10 steps by default.
+observations. The default `cov-g` planner uses covariance guidance from
+Feng et al., ICML 2025, Eq. 7, and generates one outcome per visit.
+The first Euler step is unguided because the guidance schedule is singular
+at time zero. Use `--ogbench-planner legacy-guidance` to reproduce the
+previous approximation, or `--ogbench-planner shooting` to rank sampled
+outcomes. Euler uses 10 steps by default.
 
 OGBench training defaults to unit gradient norm and clips the clean
 bootstrap estimate at each sampling step while retaining the estimated

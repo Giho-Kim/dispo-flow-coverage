@@ -143,7 +143,7 @@ def main():
     parser.add_argument('--ode-steps', type=int)
     parser.add_argument('--ode-solver', choices=['heun', 'euler'])
     parser.add_argument('--fourier-kernels', type=Path, help='Original kernels for a legacy OGBench checkpoint')
-    parser.add_argument('--ogbench-planner', choices=['shooting', 'legacy-guidance'])
+    parser.add_argument('--ogbench-planner', choices=['shooting', 'legacy-guidance', 'cov-g'])
     args = parser.parse_args()
     if args.ode_steps is not None and args.ode_steps < 1:
         parser.error('--ode-steps must be positive')

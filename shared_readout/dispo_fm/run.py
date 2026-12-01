@@ -55,7 +55,7 @@ def evaluate_round(learner, output, spec, final_round, *, final_update=None, ski
         return
     banks, tasks, candidates = spec['eval_banks'], spec['eval_tasks'], learner.config.candidates
     if ogbench:
-        candidates = 1 if spec['ogbench_planner'] == 'legacy-guidance' else spec['ogbench_eval_candidates']
+        candidates = 1 if spec['ogbench_planner'] in ('legacy-guidance', 'cov-g') else spec['ogbench_eval_candidates']
     details = (dict(horizon=spec['episode_steps']) if spec['environment'] in ('fourrooms', 'ocbench', 'ogbench') else dict(banks=banks))
     print(json.dumps(dict(event='eval_start', round=current, tasks=tasks, candidates=candidates, **details)), flush=True)
     row, arrays = evaluate_learner(learner, spec, banks=banks, candidates=candidates, tasks=tasks)
@@ -108,7 +108,7 @@ def main():
     parser.add_argument('--bootstrap-clip', choices=['keep-noise', 'legacy', 'final-only'])
     parser.add_argument('--gradient-norm', choices=['normalize', 'clip'])
     parser.add_argument('--fourier-kernels', type=Path, help='Original kernels for a legacy OGBench checkpoint')
-    parser.add_argument('--ogbench-planner', choices=['shooting', 'legacy-guidance'])
+    parser.add_argument('--ogbench-planner', choices=['shooting', 'legacy-guidance', 'cov-g'])
     parser.add_argument('--ogbench-eval-outcome-clip', choices=['keep-noise', 'legacy', 'final-only'])
     parser.add_argument('--ogbench-eval-readout-clip', choices=['keep-noise', 'legacy', 'final-only'])
     parser.add_argument('--ogbench-eval-candidates', type=int)
@@ -159,8 +159,8 @@ def main():
         parser.error('--ode-steps must be positive')
     if args.ogbench_eval_candidates is not None and args.ogbench_eval_candidates < 1:
         parser.error('--ogbench-eval-candidates must be positive')
-    if args.ogbench_planner == 'legacy-guidance' and args.ogbench_eval_outcome_clip == 'keep-noise':
-        parser.error('Legacy guidance requires legacy or final-only outcome clipping')
+    if args.ogbench_planner in ('legacy-guidance', 'cov-g') and args.ogbench_eval_outcome_clip == 'keep-noise':
+        parser.error('Guidance requires legacy or final-only outcome clipping')
     if args.tilt is not None and (not np.isfinite(args.tilt) or args.tilt < 0):
         parser.error('--tilt must be finite and nonnegative')
     if args.goal_pool_multiplier is not None and args.goal_pool_multiplier < 1:
@@ -298,17 +298,17 @@ def main():
 
                 configure_fourier_kernels(learner, args.fourier_kernels)
                 for key, default in (('bootstrap_clip', 'keep-noise'), ('gradient_norm', 'normalize'),
-                                     ('ogbench_planner', 'shooting'), ('ogbench_eval_candidates', 128),
+                                     ('ogbench_planner', 'cov-g'), ('ogbench_eval_candidates', 128),
                                      ('ogbench_eval_readout_clip', 'keep-noise')):
                     value = getattr(args, key)
                     spec[key] = spec.get(key, default) if value is None else value
                 if args.ogbench_eval_outcome_clip is not None:
                     spec['ogbench_eval_outcome_clip'] = args.ogbench_eval_outcome_clip
                 elif args.ogbench_planner is not None or 'ogbench_eval_outcome_clip' not in spec:
-                    spec['ogbench_eval_outcome_clip'] = ('legacy' if spec['ogbench_planner'] == 'legacy-guidance'
+                    spec['ogbench_eval_outcome_clip'] = ('legacy' if spec['ogbench_planner'] in ('legacy-guidance', 'cov-g')
                                                          else 'keep-noise')
-                if spec['ogbench_planner'] == 'legacy-guidance' and spec['ogbench_eval_outcome_clip'] == 'keep-noise':
-                    parser.error('Legacy guidance requires legacy or final-only outcome clipping')
+                if spec['ogbench_planner'] in ('legacy-guidance', 'cov-g') and spec['ogbench_eval_outcome_clip'] == 'keep-noise':
+                    parser.error('Guidance requires legacy or final-only outcome clipping')
                 learner.config.normalize_gradients = spec['gradient_norm'] == 'normalize'
                 updates_per_round = spec['updates_per_round']
                 if args.rounds is None:

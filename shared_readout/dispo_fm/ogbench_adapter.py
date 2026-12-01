@@ -98,14 +98,14 @@ def evaluate_antmaze(learner, spec, episodes, seed, candidates=None):
     from tqdm import tqdm
 
     rng = torch.Generator(device=learner.device).manual_seed(seed)
-    planner = spec.get('ogbench_planner', 'shooting')
+    planner = spec.get('ogbench_planner', 'cov-g')
     if candidates is not None and candidates < 1:
         raise ValueError('Expected at least one OGBench candidate')
-    if planner == 'legacy-guidance':
+    if planner in ('legacy-guidance', 'cov-g'):
         candidates = 1
     elif candidates is None:
         candidates = spec.get('ogbench_eval_candidates', 128)
-    outcome_clip = spec.get('ogbench_eval_outcome_clip', 'legacy' if planner == 'legacy-guidance' else 'keep-noise')
+    outcome_clip = spec.get('ogbench_eval_outcome_clip', 'legacy' if planner in ('legacy-guidance', 'cov-g') else 'keep-noise')
     readout_clip = spec.get('ogbench_eval_readout_clip', 'keep-noise')
     returns = np.zeros(episodes)
     dense_returns = np.zeros(episodes)
@@ -148,8 +148,9 @@ def evaluate_antmaze(learner, spec, episodes, seed, candidates=None):
                 active = np.ones(stop - start, dtype=bool)
                 for _ in range(horizon):
                     observation = learner.tensor(observations)
-                    if planner == 'legacy-guidance':
-                        outcomes = learner.flow.sample(observation, rng, guidance=guidance, step_clip=outcome_clip)
+                    if planner in ('legacy-guidance', 'cov-g'):
+                        outcomes = learner.flow.sample(observation, rng, guidance=guidance, step_clip=outcome_clip,
+                                                       guidance_method='cov-g' if planner == 'cov-g' else 'legacy')
                     else:
                         bank = learner.flow.sample(observation.repeat_interleave(candidates, dim=0), rng,
                                                    step_clip=outcome_clip).reshape(len(observation), candidates, -1)
