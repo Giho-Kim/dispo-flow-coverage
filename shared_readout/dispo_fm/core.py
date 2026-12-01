@@ -93,7 +93,7 @@ class Flow:
         return result.clone()
 
     def _integrate_cov_guidance(self, x, context, guidance):
-        """FM covariance guidance (Feng et al., Eq. 7), with an unguided t=0 step."""
+        """Endpoint reward guidance with the paper's linear-decay schedule."""
         if self.solver[0] != 'euler':
             raise ValueError('cov-g guidance currently requires Euler integration')
         dt = 1 / self.solver_steps
@@ -104,10 +104,9 @@ class Flow:
                 value = x.detach().requires_grad_(True)
                 velocity = self.ema.velocity(value, embedding, context_embedding)
                 endpoint = value + (1 - t) * velocity
-                if step:
-                    reward = (endpoint * guidance).sum()
-                    gradient = torch.autograd.grad(reward, value)[0]
-                    velocity = velocity + ((1 - t) / t) * gradient
+                reward = (endpoint * guidance).sum()
+                gradient = torch.autograd.grad(reward, value)[0]
+                velocity = velocity + (1 - t) * gradient
                 if self.solver[3]:
                     endpoint = (value + (1 - t) * velocity).clamp(-1, 1)
                     x = value.lerp(endpoint, dt / (1 - t)).detach()

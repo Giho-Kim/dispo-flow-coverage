@@ -138,10 +138,11 @@ score is the mean success rate across tasks. Task success rates, per-episode
 success, lengths, and rewards are saved. Standalone evaluation uses the same
 250-episode default. Inference batches up to 50 episodes on the GPU.
 The EMA policy fits dense AntMaze reward weights from up to 10,000 next
-observations. The default `cov-g` planner uses covariance guidance from
-Feng et al., ICML 2025, Eq. 7, and generates one outcome per visit.
-The first Euler step is unguided because the guidance schedule is singular
-at time zero. Use `--ogbench-planner legacy-guidance` to reproduce the
+observations. The default `cov-g` planner differentiates the predicted
+endpoint reward with respect to the current sample and applies linear-decay
+guidance, as in the experimental implementation of Feng et al., ICML 2025.
+It applies guidance at every step, including time zero. Use
+`--ogbench-planner legacy-guidance` to reproduce the
 previous approximation, or `--ogbench-planner shooting` to rank sampled
 outcomes. Euler uses 10 steps by default.
 
