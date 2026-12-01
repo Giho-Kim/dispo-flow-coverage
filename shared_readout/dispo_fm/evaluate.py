@@ -30,7 +30,7 @@ def evaluate_learner(learner, spec, banks=DEFAULT_BANKS, candidates=None, tasks=
             raise ValueError('Expected at least one evaluation episode')
         from .ogbench_adapter import evaluate_antmaze
 
-        return evaluate_antmaze(learner, spec, tasks, seed)
+        return evaluate_antmaze(learner, spec, tasks, seed, candidates)
     config = learner.config
     candidates = config.candidates if candidates is None else candidates
     if min(banks, tasks) < 1 or candidates < config.elites:
@@ -142,6 +142,8 @@ def main():
     parser.add_argument('--device', default='auto', help='auto, cpu, cuda, or cuda:N')
     parser.add_argument('--ode-steps', type=int)
     parser.add_argument('--ode-solver', choices=['heun', 'euler'])
+    parser.add_argument('--fourier-kernels', type=Path, help='Original kernels for a legacy OGBench checkpoint')
+    parser.add_argument('--ogbench-planner', choices=['shooting', 'legacy-guidance'])
     args = parser.parse_args()
     if args.ode_steps is not None and args.ode_steps < 1:
         parser.error('--ode-steps must be positive')
@@ -155,6 +157,14 @@ def main():
         if args.ode_solver is not None:
             learner.config.ode_solver = args.ode_solver
         candidates = learner.config.candidates if args.candidates is None else args.candidates
+        if spec and spec['environment'] == 'ogbench':
+            candidates = args.candidates
+            if args.ogbench_planner:
+                spec['ogbench_planner'] = args.ogbench_planner
+                spec.pop('ogbench_eval_outcome_clip', None)
+            if args.fourier_kernels:
+                from .ogbench_adapter import configure_fourier_kernels
+                configure_fourier_kernels(learner, args.fourier_kernels)
         row, arrays = evaluate_learner(learner, spec, args.banks, candidates, args.tasks)
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))

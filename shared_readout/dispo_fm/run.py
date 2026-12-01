@@ -38,14 +38,15 @@ def upload_checkpoint(run, output, current):
                      aliases=['latest', f'round-{current}'])
 
 
-def evaluate_round(learner, output, spec, final_round, *, skip_completed=False, run=None):
+def evaluate_round(learner, output, spec, final_round, *, final_update=None, skip_completed=False, run=None):
     every = spec['eval_every']
     current = learner.round
     if not every or spec['environment'] == 'continuous':
         return
     ogbench = spec['environment'] == 'ogbench'
     if ogbench:
-        if not learner.flow.steps or learner.flow.steps % (every * spec['updates_per_round']):
+        if not learner.flow.steps or (learner.flow.steps != final_update and
+                                      learner.flow.steps % (every * spec['updates_per_round'])):
             return
     elif current != final_round and (current == 0 or current % every):
         return
@@ -54,7 +55,7 @@ def evaluate_round(learner, output, spec, final_round, *, skip_completed=False, 
         return
     banks, tasks, candidates = spec['eval_banks'], spec['eval_tasks'], learner.config.candidates
     if ogbench:
-        candidates = 1
+        candidates = 1 if spec['ogbench_planner'] == 'legacy-guidance' else spec['ogbench_eval_candidates']
     details = (dict(horizon=spec['episode_steps']) if spec['environment'] in ('fourrooms', 'ocbench', 'ogbench') else dict(banks=banks))
     print(json.dumps(dict(event='eval_start', round=current, tasks=tasks, candidates=candidates, **details)), flush=True)
     row, arrays = evaluate_learner(learner, spec, banks=banks, candidates=candidates, tasks=tasks)
@@ -104,6 +105,13 @@ def main():
     parser.add_argument('--lr-total-updates', type=int, help='Cosine learning-rate schedule length; overrides the saved schedule on resume')
     parser.add_argument('--ode-steps', type=int, help=f'ODE steps (default: {Config.ode_steps})')
     parser.add_argument('--ode-solver', choices=['heun', 'euler'], help=f'ODE solver (default: {Config.ode_solver})')
+    parser.add_argument('--bootstrap-clip', choices=['keep-noise', 'legacy', 'final-only'])
+    parser.add_argument('--gradient-norm', choices=['normalize', 'clip'])
+    parser.add_argument('--fourier-kernels', type=Path, help='Original kernels for a legacy OGBench checkpoint')
+    parser.add_argument('--ogbench-planner', choices=['shooting', 'legacy-guidance'])
+    parser.add_argument('--ogbench-eval-outcome-clip', choices=['keep-noise', 'legacy', 'final-only'])
+    parser.add_argument('--ogbench-eval-readout-clip', choices=['keep-noise', 'legacy', 'final-only'])
+    parser.add_argument('--ogbench-eval-candidates', type=int)
     parser.add_argument('--candidates', type=int, default=1000)
     parser.add_argument('--save-every', type=int, help='Snapshot and W&B interval: updates for OGBench (default: 100000), rounds otherwise (default: 5); 0 saves initial/final snapshots')
     parser.add_argument('--eval-every', type=int, help='Rounds between evaluations (OGBench: 20 = 100000 updates, Garnet: 5; 0 disables)')
@@ -149,6 +157,10 @@ def main():
             parser.error(f'Invalid {key}')
     if args.ode_steps is not None and args.ode_steps < 1:
         parser.error('--ode-steps must be positive')
+    if args.ogbench_eval_candidates is not None and args.ogbench_eval_candidates < 1:
+        parser.error('--ogbench-eval-candidates must be positive')
+    if args.ogbench_planner == 'legacy-guidance' and args.ogbench_eval_outcome_clip == 'keep-noise':
+        parser.error('Legacy guidance requires legacy or final-only outcome clipping')
     if args.tilt is not None and (not np.isfinite(args.tilt) or args.tilt < 0):
         parser.error('--tilt must be finite and nonnegative')
     if args.goal_pool_multiplier is not None and args.goal_pool_multiplier < 1:
@@ -225,6 +237,7 @@ def main():
                     feature_high = tuple(map(float, features.max(axis=0)[:-1])) + (1.,)
                 elif new_ogbench:
                     from .ogbench_adapter import load_replay, open_env
+                    from .features import make_fourier_kernels
 
                     dataset = args.ogbench_dataset
                     env = open_env(dataset)
@@ -236,7 +249,8 @@ def main():
                     finally:
                         env.close()
                     print(f'Loading OGBench training data and Fourier features: {dataset}', flush=True)
-                    replay = load_replay(dataset, device)
+                    fourier_kernels = make_fourier_kernels(obs_dim)
+                    replay = load_replay(dataset, device, fourier_kernels)
                     spec.update(ogbench_dataset=dataset, offline_data='OGBench release')
                     steps_per_epoch = replay.size // args.batch_size
                     if not 0 < steps_per_epoch <= TRAIN_UPDATES:
@@ -272,12 +286,30 @@ def main():
                 learner = Learner(c, device)
                 if ocbench or new_ogbench:
                     learner.replay = replay
+                    if new_ogbench:
+                        learner.fourier_kernels = fourier_kernels
                 elif args.offline_data:
                     from .offline_data import load_replay
                     learner.replay = load_replay(args.offline_data, spec)
                     spec['offline_data'] = str(args.offline_data.resolve())
             ogbench = spec['environment'] == 'ogbench'
             if ogbench:
+                from .ogbench_adapter import configure_fourier_kernels
+
+                configure_fourier_kernels(learner, args.fourier_kernels)
+                for key, default in (('bootstrap_clip', 'keep-noise'), ('gradient_norm', 'normalize'),
+                                     ('ogbench_planner', 'shooting'), ('ogbench_eval_candidates', 128),
+                                     ('ogbench_eval_readout_clip', 'keep-noise')):
+                    value = getattr(args, key)
+                    spec[key] = spec.get(key, default) if value is None else value
+                if args.ogbench_eval_outcome_clip is not None:
+                    spec['ogbench_eval_outcome_clip'] = args.ogbench_eval_outcome_clip
+                elif args.ogbench_planner is not None or 'ogbench_eval_outcome_clip' not in spec:
+                    spec['ogbench_eval_outcome_clip'] = ('legacy' if spec['ogbench_planner'] == 'legacy-guidance'
+                                                         else 'keep-noise')
+                if spec['ogbench_planner'] == 'legacy-guidance' and spec['ogbench_eval_outcome_clip'] == 'keep-noise':
+                    parser.error('Legacy guidance requires legacy or final-only outcome clipping')
+                learner.config.normalize_gradients = spec['gradient_norm'] == 'normalize'
                 updates_per_round = spec['updates_per_round']
                 if args.rounds is None:
                     target_updates = spec['default_updates']
@@ -338,12 +370,13 @@ def main():
                 updates = spec['pretrain_updates']
                 for _ in tqdm(range(updates), desc='Pretraining', unit='update',
                               dynamic_ncols=True, disable=updates == 0):
-                    learner.update_tensor(coverage=coverage, bootstrap_step_clip=ogbench)
+                    learner.update_tensor(coverage=coverage, bootstrap_step_clip=spec.get('bootstrap_clip', False))
                 save_round(learner, args.output, spec, snapshot=True)
                 if run is not None:
                     upload_checkpoint(run, args.output, learner.round)
             resuming_latest = args.resume and args.resume.resolve() == (args.output / 'checkpoint.npz').resolve()
             evaluate_round(learner, args.output, spec, args.rounds,
+                           final_update=target_updates if ogbench else None,
                            skip_completed=resuming_latest and not evaluation_overridden, run=run)
             while (learner.flow.steps < target_updates if ogbench else learner.round < args.rounds):
                 next_round = learner.round + 1
@@ -359,7 +392,8 @@ def main():
                     losses = []
                     with tqdm(total=updates, desc=f'OGBench updates from {learner.flow.steps}', unit='update') as progress:
                         for _ in range(updates):
-                            losses.append(learner.update_tensor(coverage=coverage, indices=next(batches), bootstrap_step_clip=True))
+                            losses.append(learner.update_tensor(coverage=coverage, indices=next(batches),
+                                                                bootstrap_step_clip=spec['bootstrap_clip']))
                             progress.update()
                     learner.round = (learner.flow.steps + updates_per_round - 1) // updates_per_round
                 else:
@@ -385,7 +419,8 @@ def main():
                                                         for key, value in row.items() if key != 'round'}})
                     if publish:
                         upload_checkpoint(run, args.output, learner.round)
-                evaluate_round(learner, args.output, spec, args.rounds, run=run)
+                evaluate_round(learner, args.output, spec, args.rounds,
+                               final_update=target_updates if ogbench else None, run=run)
         finally:
             lock.unlink()
             if run is not None:

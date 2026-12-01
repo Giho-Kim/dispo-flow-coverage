@@ -137,9 +137,21 @@ with OGBench success termination and the environment time limit. The overall
 score is the mean success rate across tasks. Task success rates, per-episode
 success, lengths, and rewards are saved. Standalone evaluation uses the same
 250-episode default. Inference batches up to 50 episodes on the GPU.
-The EMA guided-FM policy still fits dense AntMaze reward weights from up to
-10,000 next observations and samples one outcome and action at each visit.
+The EMA policy fits dense AntMaze reward weights from up to 10,000 next
+observations. At each visit it ranks 128 sampled outcomes by default and
+generates one action for the best outcome. Set `--ogbench-eval-candidates` on
+training or `--candidates` on standalone evaluation to change this count.
+Use `--ogbench-planner legacy-guidance` to reproduce the previous planner.
 Euler uses 10 steps by default.
+
+OGBench training defaults to unit gradient norm and clips the clean
+bootstrap estimate at each sampling step while retaining the estimated
+noise. Evaluation uses this clipping rule for unguided outcomes and actions.
+For controlled comparisons, `--gradient-norm clip` restores the old
+gradient cap and `--bootstrap-clip legacy` restores the previous bootstrap
+update. Checkpoints store the Fourier kernels. When loading a legacy
+checkpoint on a runtime that generates a different basis, supply the original
+kernels using `--fourier-kernels`.
 
 To train seeds 0–4 from scratch for 500,000 updates each:
 

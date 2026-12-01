@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from .core import Replay
-from .features import fourier_features
+from .features import fourier_features, make_fourier_kernels
 
 
 DATASETS = tuple(f'antmaze-medium-{kind}-v0' for kind in ('navigate', 'stitch', 'explore'))
@@ -42,7 +42,7 @@ def open_env(dataset, terminate_at_goal=False):
             Path(path).unlink(missing_ok=True)
 
 
-def load_replay(dataset, device):
+def load_replay(dataset, device, kernels=None):
     from ogbench.utils import DEFAULT_DATASET_DIR, download_datasets, load_dataset
 
     download_datasets([dataset])
@@ -52,11 +52,29 @@ def load_replay(dataset, device):
     replay.size = replay.capacity = len(observations)
     replay.arrays = dict(
         observations=observations, actions=data['actions'],
-        features=fourier_features(observations, device),
+        features=fourier_features(observations, device, kernels),
         next_observations=data['next_observations'],
         terminated=np.zeros(replay.size, dtype=bool), truncated=data['terminals'].astype(bool),
     )
     return replay
+
+
+def configure_fourier_kernels(learner, path=None):
+    if learner.fourier_kernels is not None and path is None:
+        return
+    if path is None:
+        kernels = make_fourier_kernels(learner.config.obs_dim)
+    else:
+        with np.load(path, allow_pickle=False) as archive:
+            kernels = tuple(archive[key] for key in ('first', 'second', 'last'))
+    replay = learner.replay.arrays
+    ids = np.linspace(0, learner.replay.size - 1, min(1024, learner.replay.size), dtype=int)
+    reconstructed = fourier_features(replay['observations'][ids], learner.device, kernels)
+    error = np.sqrt(np.mean((reconstructed - replay['features'][ids]) ** 2))
+    if not np.isfinite(error) or error > .005:
+        raise ValueError(f'Fourier features differ from this checkpoint (RMS {error:.4g}); '
+                         'supply its original kernels with --fourier-kernels')
+    learner.fourier_kernels = kernels
 
 
 def epoch_batches(size, batch_size, seed, start=0):
@@ -75,11 +93,20 @@ def epoch_batches(size, batch_size, seed, start=0):
 
 
 @torch.no_grad()
-def evaluate_antmaze(learner, spec, episodes, seed):
+def evaluate_antmaze(learner, spec, episodes, seed, candidates=None):
     """Official task resets and success termination, with batched FM inference."""
     from tqdm import tqdm
 
     rng = torch.Generator(device=learner.device).manual_seed(seed)
+    planner = spec.get('ogbench_planner', 'shooting')
+    if candidates is not None and candidates < 1:
+        raise ValueError('Expected at least one OGBench candidate')
+    if planner == 'legacy-guidance':
+        candidates = 1
+    elif candidates is None:
+        candidates = spec.get('ogbench_eval_candidates', 128)
+    outcome_clip = spec.get('ogbench_eval_outcome_clip', 'legacy' if planner == 'legacy-guidance' else 'keep-noise')
+    readout_clip = spec.get('ogbench_eval_readout_clip', 'keep-noise')
     returns = np.zeros(episodes)
     dense_returns = np.zeros(episodes)
     successes = np.zeros(episodes, dtype=bool)
@@ -89,7 +116,8 @@ def evaluate_antmaze(learner, spec, episodes, seed):
     indices = np.random.default_rng(seed).choice(
         learner.replay.size, min(10_000, learner.replay.size), replace=False)
     next_obs = learner.replay.arrays['next_observations'][indices]
-    design = fourier_features(next_obs, learner.device).astype(np.float64)
+    configure_fourier_kernels(learner)
+    design = fourier_features(next_obs, learner.device, learner.fourier_kernels).astype(np.float64)
     # The regression design is shared across all episode goals.
     inverse_design = np.linalg.pinv(design)
     with tqdm(total=episodes, desc='OGBench evaluation', unit='episode') as progress:
@@ -115,15 +143,20 @@ def evaluate_antmaze(learner, spec, episodes, seed):
                 reward_targets = np.exp(
                     -np.linalg.norm(next_obs[:, None, :2] - goals[None], axis=2) / 20)
                 weights = learner.tensor((inverse_design @ reward_targets).T)
+                weights[:, -1] = 0
                 guidance = .5 * weights * learner.flow.span * .5
-                # The final Fourier feature is constant, so it cannot rank continuing outcomes.
-                guidance[:, -1] = 0
                 active = np.ones(stop - start, dtype=bool)
                 for _ in range(horizon):
                     observation = learner.tensor(observations)
-                    outcomes = learner.flow.sample(observation, rng, guidance=guidance, step_clip=True)
+                    if planner == 'legacy-guidance':
+                        outcomes = learner.flow.sample(observation, rng, guidance=guidance, step_clip=outcome_clip)
+                    else:
+                        bank = learner.flow.sample(observation.repeat_interleave(candidates, dim=0), rng,
+                                                   step_clip=outcome_clip).reshape(len(observation), candidates, -1)
+                        best = (bank * weights[:, None]).sum(dim=-1).argmax(dim=1)
+                        outcomes = bank[torch.arange(len(observation), device=learner.device), best]
                     context = torch.cat((observation, outcomes), dim=1)
-                    normalized = learner.readout.sample(context, rng)
+                    normalized = learner.readout.sample(context, rng, step_clip=readout_clip)
                     actions = (learner.action_low + (normalized + 1) * .5 * learner.action_span).cpu().numpy()
                     actions = np.clip(actions, -1, 1)
                     for j in np.flatnonzero(active):
@@ -151,7 +184,8 @@ def evaluate_antmaze(learner, spec, episodes, seed):
                     for task in np.unique(goal_ids)}
     row = dict(round=learner.round, updates=learner.flow.steps, mean_return=float(returns.mean()),
                success_rate=float(np.mean(list(task_success.values()))),
-               task_success_rates=task_success, horizon=horizon, candidates=1,
+               task_success_rates=task_success, horizon=horizon, candidates=candidates,
+               planner=planner, outcome_clip=outcome_clip, readout_clip=readout_clip,
                protocol='OGBench official goal resets and success termination; mean success over tasks')
     return row, dict(returns=returns, dense_returns=dense_returns, success=successes,
                      goal_ids=goal_ids, lengths=lengths)

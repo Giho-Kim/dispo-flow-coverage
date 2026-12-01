@@ -56,8 +56,12 @@ class Flow:
 
     @torch.no_grad()
     def sample(self, context, rng, count=None, guidance=None, *, step_clip=False):
+        if step_clip is True or (not step_clip and self.outcome and self.config.outcome_step_clip):
+            step_clip = 'legacy'
+        elif step_clip == 'final-only':
+            step_clip = False
         solver = (self.config.ode_solver, self.config.ode_steps, self.outcome and self.config.outcome_simplex,
-                  self.outcome and (self.config.outcome_step_clip or step_clip))
+                  step_clip)
         if self.solver != solver:
             self.solver = solver
             self.solver_steps = self.config.ode_steps
@@ -104,6 +108,21 @@ class Flow:
         # A single context can condition a whole bank without repeated embedding/FiLM work.
         dt = 1 / self.solver_steps
         context_embedding = self.ema.context_embedding(context)
+        if self.solver[3] == 'keep-noise':
+            if guidance is not None:
+                raise ValueError('Keep-noise clipping is for unguided sampling')
+            for step, embedding in enumerate(self.time_embeddings[:-1]):
+                t = step * dt
+                v = self.ema.velocity(x, embedding, context_embedding)
+                if self.solver[0] == 'heun':
+                    next_v = self.ema.velocity(x + dt * v, self.time_embeddings[step + 1], context_embedding)
+                    v = .5 * (v + next_v)
+                clean = (x + (1 - t) * v).clamp(-1, 1)
+                # Clip the clean estimate while retaining the noise estimate.
+                noise = x - t * v
+                next_t = (step + 1) * dt
+                x = next_t * clean + (1 - next_t) * noise
+            return self.lower + (x.clamp(-1, 1) + 1) * .5 * self.span
         if guidance is not None and not self.solver[3]:
             # A score shift t*g induces the velocity shift (1-t)*g for
             # x_t = (1-t)*noise + t*outcome, including the limit at t=0.
@@ -169,7 +188,13 @@ class Flow:
     def backward(self, loss):
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1., error_if_nonfinite=True)
+        if self.config.normalize_gradients:
+            parameters = [p for p in self.net.parameters() if p.grad is not None]
+            norm = torch.nn.utils.clip_grad_norm_(parameters, float('inf'), error_if_nonfinite=True)
+            with torch.no_grad():
+                torch._foreach_mul_([p.grad for p in parameters], norm.clamp_min(1e-12).reciprocal())
+        else:
+            torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1., error_if_nonfinite=True)
 
     def step(self):
         c = self.config
@@ -243,6 +268,7 @@ class Config:
     ode_solver: str = 'euler'
     outcome_simplex: bool = False
     outcome_step_clip: bool = False
+    normalize_gradients: bool = False
     lr: float = .0003
     tau: float = .005
     candidates: int = 1000
@@ -326,6 +352,7 @@ class Learner:
         self.ridge = config.ridge * torch.eye(config.feature_dim, device=self.device, dtype=torch.float64)
         self.replay = Replay()
         self.gram_ema = None
+        self.fourier_kernels = None
         self.coverage_projection = None
         if config.coverage_joint_dim:
             projection_rng = np.random.default_rng(731)
@@ -513,6 +540,9 @@ class Learner:
                     history=self.history, run_spec=run_spec)
         arrays = {f'replay/{k}': v[:self.replay.size] for k, v in self.replay.arrays.items()}
         arrays['model_rng'] = self.model_rng.get_state().numpy()
+        if self.fourier_kernels is not None:
+            for index, kernel in enumerate(self.fourier_kernels):
+                arrays[f'fourier_kernel/{index}'] = kernel
         if self.coverage_projection is not None:
             for index, projection in enumerate(self.coverage_projection):
                 arrays[f'coverage_projection/{index}'] = projection.cpu().numpy()
@@ -561,6 +591,8 @@ class Learner:
                 else:
                     config['ode_solver'] = 'heun'
             obj = cls(Config(**config), device)
+            if 'fourier_kernel/0' in data:
+                obj.fourier_kernels = tuple(data[f'fourier_kernel/{i}'] for i in range(3))
             if 'gram_ema' in data:
                 obj.gram_ema = torch.as_tensor(data['gram_ema'], dtype=torch.float64, device=obj.device)
             if spec.get('environment') == 'ogbench' and spec.get('method') == 'coverage' and not obj.config.coverage_joint_dim:

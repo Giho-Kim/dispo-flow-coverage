@@ -7,9 +7,7 @@ import torch
 FOURIER_DIM = 128
 
 
-@torch.no_grad()
-def fourier_features(observations, device):
-    """DiSPO's fixed grouped RandMLP followed by sine, cosine and bias."""
+def make_fourier_kernels(obs_dim):
     groups, width = FOURIER_DIM // 2, 32
     rng = torch.Generator().manual_seed(0)
 
@@ -17,11 +15,22 @@ def fourier_features(observations, device):
         weight = torch.empty(shape, dtype=torch.float32)
         # Flax's default LeCun initialization uses a truncated normal.
         torch.nn.init.trunc_normal_(weight, a=-2., b=2., generator=rng)
-        return (weight / (fan_in ** .5 * .8796256610342398)).to(device)
+        return (weight / (fan_in ** .5 * .8796256610342398)).numpy()
 
-    first = kernel((observations.shape[1], groups * width), observations.shape[1])
-    second = kernel((groups, width, width), width)
-    last = kernel((groups, width, 1), width)
+    return (
+        kernel((obs_dim, groups * width), obs_dim),
+        kernel((groups, width, width), width),
+        kernel((groups, width, 1), width),
+    )
+
+
+@torch.no_grad()
+def fourier_features(observations, device, kernels=None):
+    """DiSPO's fixed grouped RandMLP followed by sine, cosine and bias."""
+    groups, width = FOURIER_DIM // 2, 32
+    if kernels is None:
+        kernels = make_fourier_kernels(observations.shape[1])
+    first, second, last = (torch.as_tensor(kernel, device=device) for kernel in kernels)
     features = np.ones((len(observations), FOURIER_DIM + 1), dtype=np.float32)
     for start in range(0, len(observations), 4096):
         batch = torch.as_tensor(observations[start:start + 4096], device=device)
