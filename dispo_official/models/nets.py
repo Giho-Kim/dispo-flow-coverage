@@ -129,3 +129,22 @@ class ConditionalUnet1D(nn.Module):
         x = nn.Dense(self.output_dim)(x)
         return x
 
+
+class RandMLP(nn.Module):
+    out_dim: int
+    hidden_dim: int = 32
+    normalize: bool = False
+
+    @nn.compact
+    def __call__(self, x):
+        x = x[:, None, :]
+        x = nn.Conv(self.hidden_dim * self.out_dim, (1,))(x)
+        x = nn.relu(x)
+        x = nn.Conv(
+            self.hidden_dim * self.out_dim, (1,), feature_group_count=self.out_dim
+        )(x)
+        x = nn.relu(x)
+        x = nn.Conv(self.out_dim, (1,), feature_group_count=self.out_dim)(x)
+        if self.normalize:
+            x = nn.tanh(x)
+        return x[:, 0, :]

@@ -7,6 +7,13 @@ import torch
 FOURIER_DIM = 128
 
 
+def fourrooms_fourier_features(device='cpu', kernels=None):
+    from environments import fourrooms_cells
+
+    coordinates = np.asarray(fourrooms_cells(), dtype=np.float32)
+    return fourier_features(coordinates, device, kernels)
+
+
 def make_fourier_kernels(obs_dim):
     groups, width = FOURIER_DIM // 2, 32
     rng = torch.Generator().manual_seed(0)

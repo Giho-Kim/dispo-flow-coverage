@@ -1,4 +1,4 @@
-"""Offline DiSPO training and goal evaluation for OGBench AntMaze."""
+"""Offline DiSPO training and goal evaluation for OGBench mazes."""
 
 from pathlib import Path
 import os
@@ -12,6 +12,7 @@ from .features import fourier_features, make_fourier_kernels
 
 
 DATASETS = tuple(f'antmaze-medium-{kind}-v0' for kind in ('navigate', 'stitch', 'explore'))
+DATASETS += ('pointmaze-large-navigate-v0',)
 TRAIN_UPDATES = 100_000
 EVAL_UPDATES = 5_000
 EVAL_EPISODES = 250
@@ -107,6 +108,7 @@ def evaluate_antmaze(learner, spec, episodes, seed, candidates=None):
         candidates = spec.get('ogbench_eval_candidates', 128)
     outcome_clip = spec.get('ogbench_eval_outcome_clip', 'legacy' if planner in ('legacy-guidance', 'cov-g') else 'keep-noise')
     readout_clip = spec.get('ogbench_eval_readout_clip', 'keep-noise')
+    guidance_strength = spec.get('ogbench_guidance_strength', .5)
     returns = np.zeros(episodes)
     dense_returns = np.zeros(episodes)
     successes = np.zeros(episodes, dtype=bool)
@@ -144,7 +146,7 @@ def evaluate_antmaze(learner, spec, episodes, seed, candidates=None):
                     -np.linalg.norm(next_obs[:, None, :2] - goals[None], axis=2) / 20)
                 weights = learner.tensor((inverse_design @ reward_targets).T)
                 weights[:, -1] = 0
-                guidance = .5 * weights * learner.flow.span * .5
+                guidance = .5 * weights * learner.flow.span * guidance_strength
                 active = np.ones(stop - start, dtype=bool)
                 for _ in range(horizon):
                     observation = learner.tensor(observations)
@@ -188,5 +190,7 @@ def evaluate_antmaze(learner, spec, episodes, seed, candidates=None):
                task_success_rates=task_success, horizon=horizon, candidates=candidates,
                planner=planner, outcome_clip=outcome_clip, readout_clip=readout_clip,
                protocol='OGBench official goal resets and success termination; mean success over tasks')
+    if planner in ('legacy-guidance', 'cov-g'):
+        row['guidance_strength'] = guidance_strength
     return row, dict(returns=returns, dense_returns=dense_returns, success=successes,
                      goal_ids=goal_ids, lengths=lengths)

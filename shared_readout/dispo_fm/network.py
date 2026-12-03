@@ -5,6 +5,44 @@ import torch
 from torch import nn
 
 
+class FQLVectorField(nn.Module):
+    """FQL's dense vector field adapted to outcome vectors."""
+
+    def __init__(self, dimension, context_dim, generator, dtype):
+        super().__init__()
+        widths = (context_dim + dimension + 1, 512, 512, 512, 512, dimension)
+        self.layers = nn.ModuleList()
+        for fan_in, fan_out in zip(widths, widths[1:]):
+            layer = nn.Linear(fan_in, fan_out, device='meta', dtype=dtype)
+            layer.to_empty(device='cpu')
+            with torch.no_grad():
+                bound = math.sqrt(6 / (fan_in + fan_out))
+                layer.weight.uniform_(-bound, bound, generator=generator)
+                layer.bias.zero_()
+            self.layers.append(layer)
+
+    def time_embedding(self, t):
+        return t.reshape(-1, 1)
+
+    def context_embedding(self, context):
+        return context
+
+    def velocity(self, x, time_embedding, context_embedding):
+        t = time_embedding.expand(len(x), -1)
+        h = torch.cat((context_embedding, x, t), dim=1)
+        for layer in self.layers[:-1]:
+            h = torch.nn.functional.gelu(layer(h), approximate='tanh')
+        return self.layers[-1](h)
+
+    def forward(self, x, t, context):
+        return self.velocity(x, self.time_embedding(t), context)
+
+    def checkpoint_parameters(self):
+        for index, layer in enumerate(self.layers):
+            yield f'mlp/{index}/w', layer.weight, True
+            yield f'mlp/{index}/b', layer.bias, False
+
+
 class ConditionalUNet(nn.Module):
     def __init__(self, dimension, context_dim, embed, downs, generator, dtype):
         super().__init__()

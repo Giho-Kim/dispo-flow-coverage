@@ -25,6 +25,17 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m unittest shared_readout.dispo
 
 See [OGBench AntMaze setup](shared_readout/dispo_fm/README.md#ogbench-antmaze) to train and evaluate DiSPO-FM on the Medium `navigate`, `stitch`, and `explore` datasets.
 
+## MiniGrid Playground
+
+To try MiniGrid Playground, install `minigrid==3.3.0` in the training environment and run:
+
+```bash
+python shared_readout/run.py train --environment playground --method uniform \
+  --device cuda --seed 0 --output shared_readout/fm_v3_results/playground_uniform_seed0
+```
+
+For coverage, change the method and output path. Both methods collect experience without task rewards. `--seed` fixes the layout and starting state, and `--train-seed` changes the training RNG independently. Every evaluation reports room visit, ball pickup, and ball delivery success (10 episodes per task by default). The outcome features combine DiSPO Fourier features with agent room, ball room, and ball possession indicators.
+
 ## Reference
 
 Chuning Zhu et al., *Distributional Successor Features Enable Zero-Shot Policy Optimization*, NeurIPS 2024. Official repository: https://github.com/WEIRDLabUW/dispo

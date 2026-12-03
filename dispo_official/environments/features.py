@@ -14,6 +14,7 @@ from torch.utils.data import Dataset
 from tqdm.rich import trange
 
 from .datasets import OfflineDataset
+from models.nets import RandMLP
 
 
 class FeatureDataset(Dataset):
@@ -252,26 +253,6 @@ class DynamicsFeatureWrapper(LearnedFeatureWrapper):
             return new_params, new_opt_state, {"loss": loss}
 
         return update_fn
-
-
-class RandMLP(nn.Module):
-    out_dim: int
-    hidden_dim: int = 32
-    normalize: bool = False
-
-    @nn.compact
-    def __call__(self, x):
-        x = x[:, None, :]
-        x = nn.Conv(self.hidden_dim * self.out_dim, (1,))(x)
-        x = nn.relu(x)
-        x = nn.Conv(
-            self.hidden_dim * self.out_dim, (1,), feature_group_count=self.out_dim
-        )(x)
-        x = nn.relu(x)
-        x = nn.Conv(self.out_dim, (1,), feature_group_count=self.out_dim)(x)
-        if self.normalize:
-            x = nn.tanh(x)
-        return x[:, 0, :]
 
 
 class RandomFeatureWrapper(FeatureWrapper):

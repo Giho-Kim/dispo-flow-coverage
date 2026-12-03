@@ -56,8 +56,15 @@ def evaluate_round(learner, output, spec, final_round, *, final_update=None, ski
     banks, tasks, candidates = spec['eval_banks'], spec['eval_tasks'], learner.config.candidates
     if ogbench:
         candidates = 1 if spec['ogbench_planner'] in ('legacy-guidance', 'cov-g') else spec['ogbench_eval_candidates']
-    details = (dict(horizon=spec['episode_steps']) if spec['environment'] in ('fourrooms', 'ocbench', 'ogbench') else dict(banks=banks))
-    print(json.dumps(dict(event='eval_start', round=current, tasks=tasks, candidates=candidates, **details)), flush=True)
+    if spec['environment'] == 'playground':
+        from .playground import TASKS
+
+        candidates = 1
+        episode_count = tasks * len(TASKS)
+    else:
+        episode_count = tasks
+    details = (dict(horizon=spec['episode_steps']) if spec['environment'] in ('fourrooms', 'ocbench', 'ogbench', 'playground') else dict(banks=banks))
+    print(json.dumps(dict(event='eval_start', round=current, tasks=episode_count, candidates=candidates, **details)), flush=True)
     row, arrays = evaluate_learner(learner, spec, banks=banks, candidates=candidates, tasks=tasks)
     summary = save_evaluation(destination, row, arrays, banks=banks, candidates=candidates, tasks=tasks, config=learner.config)
     print(json.dumps(dict(event='eval_done', **summary)), flush=True)
@@ -79,12 +86,12 @@ def main():
                         default=os.environ.get('WANDB_MODE', 'online'))
     parser.add_argument('--resume', type=Path)
     parser.add_argument('--offline-data', type=Path, help='Local offline replay dataset; disables online collection')
-    parser.add_argument('--environment', choices=['garnet', 'fourrooms', 'continuous', 'ocbench', 'ogbench'], default='garnet')
+    parser.add_argument('--environment', choices=['garnet', 'fourrooms', 'continuous', 'ocbench', 'ogbench', 'playground'], default='garnet')
     parser.add_argument('--ogbench-dataset', choices=DATASETS, default=DATASETS[0])
     parser.add_argument('--ocbench-task', default=DEFAULT_OCBENCH_TASK)
     parser.add_argument('--ocbench-shards', type=int, default=1)
     parser.add_argument('--branching', type=int, choices=[1, 2], default=1)
-    parser.add_argument('--features',choices=['state','state-action','rbf'],default='state')
+    parser.add_argument('--features',choices=['state','state-action','rbf','fourier'],default='state')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--train-seed', type=int, help='Model and training RNG seed for a new run (defaults to --seed)')
     parser.add_argument('--method', choices=['coverage', 'uniform'],
@@ -109,6 +116,8 @@ def main():
     parser.add_argument('--gradient-norm', choices=['normalize', 'clip'])
     parser.add_argument('--fourier-kernels', type=Path, help='Original kernels for a legacy OGBench checkpoint')
     parser.add_argument('--ogbench-planner', choices=['shooting', 'legacy-guidance', 'cov-g'])
+    parser.add_argument('--ogbench-guidance-strength', '--guidance-strength', type=float,
+                        help='Evaluation guidance coefficient (OGBench: 0.5; Playground: 1.0)')
     parser.add_argument('--ogbench-eval-outcome-clip', choices=['keep-noise', 'legacy', 'final-only'])
     parser.add_argument('--ogbench-eval-readout-clip', choices=['keep-noise', 'legacy', 'final-only'])
     parser.add_argument('--ogbench-eval-candidates', type=int)
@@ -116,7 +125,8 @@ def main():
     parser.add_argument('--save-every', type=int, help='Snapshot and W&B interval: updates for OGBench (default: 100000), rounds otherwise (default: 5); 0 saves initial/final snapshots')
     parser.add_argument('--eval-every', type=int, help='Rounds between evaluations (OGBench: 20 = 100000 updates, Garnet: 5; 0 disables)')
     parser.add_argument('--eval-banks', type=int, help=f'Banks per state for Garnet evaluation (default: {DEFAULT_BANKS})')
-    parser.add_argument('--eval-tasks', type=int, help='Evaluation reward tasks or rollout episodes')
+    parser.add_argument('--eval-tasks', type=int,
+                        help='Evaluation reward tasks or rollout episodes per Playground task')
     parser.add_argument('--device', default='auto', help='auto, cpu, cuda, or cuda:N')
     parser.add_argument('--tiny', action='store_true', help='Small network for smoke tests only')
     args = parser.parse_args()
@@ -144,10 +154,15 @@ def main():
 
     if not args.resume and args.features == 'rbf' and args.environment != 'fourrooms':
         parser.error('--features rbf requires Four Rooms')
+    if not args.resume and args.features == 'fourier' and args.environment != 'fourrooms':
+        parser.error('--features fourier requires Four Rooms')
+    if not args.resume and args.environment == 'playground' and (
+            args.features != 'state' or args.offline_data is not None):
+        parser.error('Playground uses structured Fourier features and online collection')
     if args.resume and args.offline_data:
         parser.error('Resume restores its replay; use --offline-data for a new run')
     if args.episode_steps is None and args.environment not in ('ocbench', 'ogbench'):
-        args.episode_steps = 64
+        args.episode_steps = 100 if args.environment == 'playground' else 64
     for key in ('rounds', 'initial_steps', 'pretrain_updates', 'steps_per_round', 'updates_per_round', 'episode_steps'):
         if getattr(args, key) is not None and getattr(args, key) < (0 if key in ('rounds', 'pretrain_updates') else 1):
             parser.error(f'Invalid {key}')
@@ -159,6 +174,9 @@ def main():
         parser.error('--ode-steps must be positive')
     if args.ogbench_eval_candidates is not None and args.ogbench_eval_candidates < 1:
         parser.error('--ogbench-eval-candidates must be positive')
+    if args.ogbench_guidance_strength is not None and (
+            not np.isfinite(args.ogbench_guidance_strength) or args.ogbench_guidance_strength < 0):
+        parser.error('--ogbench-guidance-strength must be finite and nonnegative')
     if args.ogbench_planner in ('legacy-guidance', 'cov-g') and args.ogbench_eval_outcome_clip == 'keep-noise':
         parser.error('Guidance requires legacy or final-only outcome clipping')
     if args.tilt is not None and (not np.isfinite(args.tilt) or args.tilt < 0):
@@ -188,6 +206,7 @@ def main():
     lock = args.output/'run.lock'
     with lock.open('x'):
         run = None
+        playground_env = None
         try:
             if args.resume:
                 learner, spec = Learner.load(args.resume, device)
@@ -214,7 +233,17 @@ def main():
                 continuous = args.environment in ('continuous', 'ocbench', 'ogbench')
                 total_updates = Config.total_updates
                 action_bounds = {}
-                if ocbench:
+                if args.environment == 'playground':
+                    from .features import FOURIER_DIM, make_fourier_kernels
+                    from .playground import FEATURE_DIM, Playground
+
+                    playground_env = Playground(args.seed, spec['episode_steps'])
+                    obs_dim = len(playground_env.initial)
+                    fdim, actions = FEATURE_DIM, playground_env.actions
+                    feature_low = (-1.,) * FOURIER_DIM + (0.,) * (fdim - FOURIER_DIM)
+                    feature_high = (1.,) * fdim
+                    fourier_kernels = make_fourier_kernels(obs_dim)
+                elif ocbench:
                     from .ocbench_adapter import load_ocbench_replay, open_env
 
                     env = open_env(args.ocbench_task)
@@ -268,37 +297,65 @@ def main():
                     actions = 2 if continuous else experiment['space'].n
                     feature_low = ((-1., 0.) if args.features == 'state' else (-1., -1., 0., 0.)) if continuous else None
                     feature_high = (1.,) * fdim if continuous else None
+                    if args.features == 'fourier':
+                        from .features import FOURIER_DIM, make_fourier_kernels
+
+                        fourier_kernels = make_fourier_kernels(2)
+                        fdim = FOURIER_DIM + 1
+                        feature_low = (-1.,) * FOURIER_DIM + (0.,)
+                        feature_high = (1.,) * fdim
                 c = Config(obs_dim, fdim, actions=actions,
                            tilt=Config.tilt if args.tilt is None else args.tilt,
                            uniform_mix=Config.uniform_mix if args.uniform_mix is None else args.uniform_mix,
                            goal_pool_multiplier=args.goal_pool_multiplier or (5 if new_ogbench and args.method == 'coverage' else 1),
-                           coverage_joint_dim=512 if new_ogbench and args.method == 'coverage' else 0,
+                           coverage_joint_dim=512 if (new_ogbench or args.environment == 'playground' or args.features == 'fourier')
+                           and args.method == 'coverage' else 0,
                            coverage_weighting=args.coverage_weighting or Config.coverage_weighting,
                            gram_ema_rate=Config.gram_ema_rate if args.gram_ema_rate is None else args.gram_ema_rate,
                            outcome_simplex=args.environment == 'garnet',
                            outcome_step_clip=args.environment == 'fourrooms',
-                           coverage_state_rbf=args.environment == 'fourrooms',
+                           coverage_state_rbf=args.environment == 'fourrooms' and args.features != 'fourier',
                            action_kind='continuous' if continuous else 'discrete',
                            seed=args.seed if args.train_seed is None else args.train_seed,
                            batch_size=args.batch_size, ode_steps=args.ode_steps or Config.ode_steps, ode_solver=args.ode_solver or Config.ode_solver, candidates=args.candidates,
                            hidden=8 if args.tiny else 256,down_dims=(8,16,32) if args.tiny else (256,512,1024),
                            feature_low=feature_low, feature_high=feature_high, total_updates=total_updates, **action_bounds)
                 learner = Learner(c, device)
+                if args.features == 'fourier':
+                    learner.fourier_kernels = fourier_kernels
+                if playground_env is not None:
+                    learner.fourier_kernels = fourier_kernels
                 if ocbench or new_ogbench:
                     learner.replay = replay
                     if new_ogbench:
                         learner.fourier_kernels = fourier_kernels
                 elif args.offline_data:
                     from .offline_data import load_replay
-                    learner.replay = load_replay(args.offline_data, spec)
+                    if args.features == 'fourier':
+                        from .features import fourrooms_fourier_features
+
+                        learner.replay = load_replay(args.offline_data, dict(spec, features='state'))
+                        phi = fourrooms_fourier_features(device, learner.fourier_kernels)
+                        replay_arrays = learner.replay.arrays
+                        replay_arrays['features'] = phi[replay_arrays['observations'].argmax(axis=1)]
+                    else:
+                        learner.replay = load_replay(args.offline_data, spec)
                     spec['offline_data'] = str(args.offline_data.resolve())
             ogbench = spec['environment'] == 'ogbench'
+            playground = spec['environment'] == 'playground'
+            if playground:
+                if args.ogbench_guidance_strength is not None:
+                    spec['ogbench_guidance_strength'] = args.ogbench_guidance_strength
+                strength = spec.setdefault('ogbench_guidance_strength', 1.)
+                if strength and learner.config.ode_solver != 'euler':
+                    parser.error('Playground evaluation guidance requires Euler integration')
             if ogbench:
                 from .ogbench_adapter import configure_fourier_kernels
 
                 configure_fourier_kernels(learner, args.fourier_kernels)
                 for key, default in (('bootstrap_clip', 'keep-noise'), ('gradient_norm', 'normalize'),
                                      ('ogbench_planner', 'cov-g'), ('ogbench_eval_candidates', 128),
+                                     ('ogbench_guidance_strength', .5),
                                      ('ogbench_eval_readout_clip', 'keep-noise')):
                     value = getattr(args, key)
                     spec[key] = spec.get(key, default) if value is None else value
@@ -330,12 +387,19 @@ def main():
             save_every = args.save_every if args.save_every is not None else spec.get('save_every', 100000 if ogbench else 5)
             spec['save_every'] = save_every
             evaluation_defaults = (('eval_every', 20 if ogbench else 5), ('eval_banks', DEFAULT_BANKS),
-                                   ('eval_tasks', 250 if ogbench else 10 if spec['environment'] == 'ocbench' else DEFAULT_TASKS))
+                                   ('eval_tasks', 250 if ogbench else 10 if playground or spec['environment'] == 'ocbench' else DEFAULT_TASKS))
             evaluation_overridden = any(getattr(args, key) is not None for key, _ in evaluation_defaults)
             for key, default in evaluation_defaults:
                 value = getattr(args, key)
                 spec[key] = spec.get(key, default) if value is None else value
-            if spec['environment'] not in ('ocbench', 'ogbench'):
+            if playground:
+                from .playground import Playground
+
+                if playground_env is None:
+                    playground_env = Playground(spec['seed'], spec['episode_steps'])
+                env = playground_env
+                feature = lambda obs, action: env.feature(obs, device, learner.fourier_kernels)
+            elif spec['environment'] not in ('ocbench', 'ogbench'):
                 if args.resume:
                     experiment = make_experiment(spec['environment'], spec['seed'], teacher_count=0, branching=spec['branching'])
                 env = experiment['env_factory']()
@@ -346,7 +410,13 @@ def main():
                     rbf = fourrooms_rbf_features()
                     feature = lambda obs, action: rbf[obs.argmax()]
                     spec['eval_tasks'] = len(FOURROOMS_GOALS)
-            coverage = spec['environment'] in ('garnet', 'fourrooms', 'ogbench') and spec['method'] == 'coverage'
+                if spec.get('features') == 'fourier':
+                    from .features import fourrooms_fourier_features
+
+                    phi = fourrooms_fourier_features(device, learner.fourier_kernels)
+                    feature = lambda obs, action: phi[obs.argmax()]
+                    spec['eval_tasks'] = len(FOURROOMS_GOALS)
+            coverage = spec['environment'] in ('garnet', 'fourrooms', 'ogbench', 'playground') and spec['method'] == 'coverage'
             if args.wandb_mode != 'disabled':
                 import wandb
 
@@ -377,7 +447,8 @@ def main():
             resuming_latest = args.resume and args.resume.resolve() == (args.output / 'checkpoint.npz').resolve()
             evaluate_round(learner, args.output, spec, args.rounds,
                            final_update=target_updates if ogbench else None,
-                           skip_completed=resuming_latest and not evaluation_overridden, run=run)
+                           skip_completed=resuming_latest and not evaluation_overridden
+                           and args.ogbench_guidance_strength is None, run=run)
             while (learner.flow.steps < target_updates if ogbench else learner.round < args.rounds):
                 next_round = learner.round + 1
                 collected_steps = 0
@@ -422,6 +493,8 @@ def main():
                 evaluate_round(learner, args.output, spec, args.rounds,
                                final_update=target_updates if ogbench else None, run=run)
         finally:
+            if playground_env is not None:
+                playground_env.close()
             lock.unlink()
             if run is not None:
                 run.finish()

@@ -34,6 +34,10 @@ def make_env_and_dataset(
         elif suite == "kitchen":
             env = KitchenWrapper(env)
         dataset = D4RLDataset(env)
+    elif suite == "ogbench":
+        from .ogbench_antmaze import load_ogbench_antmaze
+
+        env, dataset = load_ogbench_antmaze(task, seed)
     elif suite == "roboverse":
         import roboverse
         from .datasets import RoboverseDataset

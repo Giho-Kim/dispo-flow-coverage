@@ -11,10 +11,8 @@ import optax
 import wandb
 from omegaconf import OmegaConf
 from orbax import checkpoint
-from torch.utils.data import DataLoader
 from tqdm.rich import tqdm
 
-from environments import make_env_and_dataset
 from models.nets import ConditionalUnet1D
 from models.sampling import get_pc_sampler
 from models.sde_lib import VPSDE
@@ -279,6 +277,9 @@ def train(config):
         config=OmegaConf.to_container(config, resolve=True, throw_on_missing=True),
     )
 
+    from environments import make_env_and_dataset
+    from torch.utils.data import DataLoader
+
     # Make environment and dataset
     env, dataset = make_env_and_dataset(
         config.env_id, config.seed, config.feat.type, config.feat.dim
@@ -356,7 +357,12 @@ def train(config):
 
             # Save checkpoint
             if (step + 1) % config.training.save_every == 0:
-                ckpt = {"config": config, "psi": psi, "policy": policy, "w": w}
+                ckpt = {
+                    "config": OmegaConf.to_container(config, resolve=True),
+                    "psi": psi,
+                    "policy": policy,
+                    "w": w,
+                }
                 checkpoint_manager.save(step, ckpt)
 
             step += 1

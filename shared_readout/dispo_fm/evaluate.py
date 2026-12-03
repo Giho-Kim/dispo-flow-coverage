@@ -20,8 +20,12 @@ def evaluate(path, banks=DEFAULT_BANKS, candidates=None, tasks=None, seed=93281,
 
 @torch.no_grad()
 def evaluate_learner(learner, spec, banks=DEFAULT_BANKS, candidates=None, tasks=None, seed=93281):
-    if spec is None or spec['environment'] not in ('garnet', 'fourrooms', 'ocbench', 'ogbench'):
-        raise ValueError('Expected a Garnet, Four Rooms, OCBench, or OGBench checkpoint')
+    if spec is None or spec['environment'] not in ('garnet', 'fourrooms', 'ocbench', 'ogbench', 'playground'):
+        raise ValueError('Expected a Garnet, Four Rooms, OCBench, OGBench, or Playground checkpoint')
+    if spec['environment'] == 'playground':
+        from .playground import evaluate_playground
+
+        return evaluate_playground(learner, spec, spec.get('eval_tasks', 10) if tasks is None else tasks, seed)
     ogbench = spec['environment'] == 'ogbench'
     if tasks is None:
         tasks = EVAL_EPISODES if ogbench else DEFAULT_TASKS
@@ -45,13 +49,21 @@ def evaluate_learner(learner, spec, banks=DEFAULT_BANKS, candidates=None, tasks=
     states, actions = p.shape[:2]
     gamma = config.gamma
     rng = np.random.default_rng(seed)
-    if spec.get('features') == 'rbf':
+    if spec.get('features') in ('rbf', 'fourier'):
         from environments import FOURROOMS_GOALS, fourrooms_cells, fourrooms_rbf_features
 
         cells = fourrooms_cells()
         tasks = len(FOURROOMS_GOALS)
-        rewards = np.eye(config.feature_dim)[[cells.index(goal) for goal in FOURROOMS_GOALS]]
-        reward_sa = np.repeat((rewards @ fourrooms_rbf_features().T)[:, :, None], actions, axis=2)
+        goal_ids = [cells.index(goal) for goal in FOURROOMS_GOALS]
+        goal_values = fourrooms_rbf_features()[:, goal_ids]
+        reward_sa = np.repeat(goal_values.T[:, :, None], actions, axis=2)
+        if spec['features'] == 'fourier':
+            from .features import fourrooms_fourier_features
+
+            phi = fourrooms_fourier_features(learner.device, learner.fourier_kernels).astype(np.float64)
+            rewards = np.linalg.lstsq(phi, goal_values, rcond=1e-4)[0].T
+        else:
+            rewards = np.eye(config.feature_dim)[goal_ids]
     else:
         rewards = rng.normal(size=(tasks, config.feature_dim))
         rewards /= np.linalg.norm(rewards, axis=1, keepdims=True)
@@ -83,9 +95,26 @@ def evaluate_learner(learner, spec, banks=DEFAULT_BANKS, candidates=None, tasks=
         row = dict(round=learner.round, mean_return=float(returns.mean()),
                    mean_regret=float((oracle - returns).mean()), mean_oracle=float(oracle.mean()),
                    horizon=horizon, protocol='DiSPO rollout with fresh planning at each step')
-        if spec.get('features') == 'rbf':
+        arrays = dict(returns=returns, oracle=oracle, rewards=rewards)
+        if spec.get('features') in ('rbf', 'fourier'):
             row['goal_cells'] = FOURROOMS_GOALS
-        return row, dict(returns=returns, oracle=oracle, rewards=rewards)
+        if spec.get('features') == 'fourier':
+            row['reward_fit_rmse'] = float(np.sqrt(np.mean((phi @ rewards.T - goal_values) ** 2)))
+            replay = learner.replay.arrays
+            state_ids = replay['observations'][:learner.replay.size].argmax(axis=1)
+            counts = np.bincount(state_ids * actions + replay['actions'][:learner.replay.size],
+                                 minlength=states * actions).reshape(states, actions)
+            # At every state, the balanced dataset's behavior selects each action uniformly.
+            if counts.min() > 0 and np.all(counts == counts[:, :1]):
+                exact = np.linalg.solve(np.eye(states) - gamma * p.mean(axis=1), (1 - gamma) * phi)
+                draws = learner.flow.sample(observations.repeat_interleave(64, dim=0), model_rng)
+                predicted = ((1 - gamma) * draws.reshape(states, 64, -1).mean(dim=1)).cpu().numpy()
+                err = predicted[:, :-1] - exact[:, :-1]
+                row['outcome_mean_rmse'] = float(np.sqrt(np.mean(err ** 2)))
+                row['outcome_constant_baseline_rmse'] = float(
+                    np.sqrt(np.mean((exact[:, :-1] - exact[:, :-1].mean(axis=0)) ** 2)))
+                arrays.update(outcome_exact_mean=exact, outcome_predicted_mean=predicted)
+        return row, arrays
 
     reward_tensor = learner.tensor(rewards)
     observations = torch.eye(states, dtype=learner.dtype, device=learner.device)

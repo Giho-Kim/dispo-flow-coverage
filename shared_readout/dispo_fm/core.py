@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .network import ConditionalUNet
+from .network import ConditionalUNet, FQLVectorField
 
 
 def resolve_device(device):
@@ -46,17 +46,26 @@ class Flow:
         self.lower = torch.as_tensor(lower, device=device, dtype=dtype).expand(dimension)
         self.upper = torch.as_tensor(upper, device=device, dtype=dtype).expand(dimension)
         self.span = self.upper - self.lower
-        self.net = ConditionalUNet(dimension, context_dim, config.hidden, config.down_dims,
-                                   generator, dtype).to(device)
+        if config.flow_backbone == 'unet':
+            net = ConditionalUNet(dimension, context_dim, config.hidden, config.down_dims, generator, dtype)
+        elif config.flow_backbone == 'fql-mlp':
+            net = FQLVectorField(dimension, context_dim, generator, dtype)
+        else:
+            raise ValueError(f'Unknown flow backbone: {config.flow_backbone}')
+        self.net = net.to(device)
         self.ema = deepcopy(self.net).requires_grad_(False).eval()
-        self.optimizer = torch.optim.AdamW(self.net.parameters(), lr=config.lr,
-                                           weight_decay=config.weight_decay,
-                                           fused=device.type == 'cuda')
+        if config.fql_optimizer:
+            self.optimizer = torch.optim.Adam(self.net.parameters(), lr=config.lr, fused=device.type == 'cuda')
+        else:
+            self.optimizer = torch.optim.AdamW(self.net.parameters(), lr=config.lr,
+                                               weight_decay=config.weight_decay, fused=device.type == 'cuda')
         self.solver = None
 
     @torch.no_grad()
     def sample(self, context, rng, count=None, guidance=None, *, step_clip=False, guidance_method='legacy'):
-        if step_clip is True or (not step_clip and self.outcome and self.config.outcome_step_clip):
+        if not step_clip and self.outcome:
+            step_clip = self.config.outcome_step_clip
+        if step_clip is True:
             step_clip = 'legacy'
         elif step_clip == 'final-only':
             step_clip = False
@@ -214,6 +223,8 @@ class Flow:
     def backward(self, loss):
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        if self.config.fql_optimizer:
+            return
         if self.config.normalize_gradients:
             parameters = [p for p in self.net.parameters() if p.grad is not None]
             norm = torch.nn.utils.clip_grad_norm_(parameters, float('inf'), error_if_nonfinite=True)
@@ -224,12 +235,13 @@ class Flow:
 
     def step(self):
         c = self.config
-        if self.steps < c.warmup:
-            lr = c.lr * self.steps / max(1, c.warmup)
-        else:
-            progress = min(1., (self.steps - c.warmup) / max(1, c.total_updates - c.warmup))
-            lr = c.lr * .5 * (1 + math.cos(math.pi * progress))
-        self.optimizer.param_groups[0]['lr'] = lr
+        if not c.fql_optimizer:
+            if self.steps < c.warmup:
+                lr = c.lr * self.steps / max(1, c.warmup)
+            else:
+                progress = min(1., (self.steps - c.warmup) / max(1, c.total_updates - c.warmup))
+                lr = c.lr * .5 * (1 + math.cos(math.pi * progress))
+            self.optimizer.param_groups[0]['lr'] = lr
         self.optimizer.step()
         self.steps += 1
         self.optimizer.zero_grad(set_to_none=True)
@@ -283,6 +295,8 @@ class Config:
     gamma: float = .99
     hidden: int = 256
     down_dims: tuple = (256,512,1024)
+    flow_backbone: str = 'unet'
+    fql_optimizer: bool = False
     feature_low: tuple = None
     feature_high: tuple = None
     warmup: int = 500
@@ -293,7 +307,7 @@ class Config:
     ode_steps: int = 10
     ode_solver: str = 'euler'
     outcome_simplex: bool = False
-    outcome_step_clip: bool = False
+    outcome_step_clip: bool | str = False
     normalize_gradients: bool = False
     lr: float = .0003
     tau: float = .005
